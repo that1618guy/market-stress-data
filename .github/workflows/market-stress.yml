@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  pages: write
 
 concurrency:
   group: market-stress
@@ -18,7 +19,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -27,6 +28,7 @@ jobs:
       - name: Compute the Market Stress Index
         run: python3 scripts/market_stress_publish.py docs/market-stress.json
       - name: Commit the new reading
+        id: commit
         # market-stress.json only when it changed; status.json on every clean run, so the page can say when the feed last checked
         run: |
           git config user.name "github-actions[bot]"
@@ -37,3 +39,20 @@ jobs:
           git commit -m "$msg"
           git pull --rebase
           git push
+          echo "pushed=1" >> "$GITHUB_OUTPUT"
+      - name: Check that Pages serves this build
+        # Pages builds main/docs on its own and can hang without an error (Dec 4: a build sat in "building" for 13 hours
+        # and the site served the previous feed). Wait until the live status.json matches what was just pushed; after
+        # 6 minutes ask Pages for a new build, and fail the run if Pages still hasn't caught up 10 minutes later.
+        if: steps.commit.outputs.pushed == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          want=$(python3 -c "import json; print(json.load(open('docs/status.json'))['checked'])")
+          url="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/status.json"
+          live() { curl -fsS "$url?t=$(date +%s)" | python3 -c "import json,sys; print(json.load(sys.stdin)['checked'])" 2>/dev/null; }
+          for i in $(seq 36); do [ "$(live)" = "$want" ] && { echo "Pages is current"; exit 0; }; sleep 10; done
+          echo "Pages is still behind after 6 minutes; requesting a new build"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" > /dev/null
+          for i in $(seq 60); do [ "$(live)" = "$want" ] && { echo "Pages is current after a new build"; exit 0; }; sleep 10; done
+          echo "::error::Pages is still serving an older feed"; exit 1
