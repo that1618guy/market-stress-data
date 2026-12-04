@@ -31,6 +31,7 @@ D = 86400
 CBOE = "https://cdn.cboe.com/api/global/us_indices/daily_prices/{}_History.csv"
 YAHOO = "https://query{}.finance.yahoo.com/v8/finance/chart/{}?period1={}&period2={}&interval=1d&includePrePost=false"
 UA = {"user-agent": "Mozilla/5.0 (sob-washout; +https://stateofblocks.com)"}
+CBOE_REFERER = {"referer": "https://www.cboe.com/"}
 
 # Every threshold lives here and is published as-is in "params", so the page never types one.
 P = {"wFear": 30.0, "wFragility": 40.0, "wDamage": 30.0,
@@ -46,11 +47,11 @@ STATE_CODE = {"calm": 0, "uneasy": 1, "stressed": 2, "panic": 3, "washout": 4, "
 
 
 # ---------------------------------------------------------------------------- loading
-def get(url, tries=4):
+def get(url, tries=4, headers=None):
     err = None
     for k in range(tries):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={**UA, **(headers or {})}), timeout=60) as r:
                 return r.read()
         except Exception as e:  # noqa: BLE001
             err = e
@@ -59,7 +60,8 @@ def get(url, tries=4):
 
 
 def cboe(name):
-    rows = list(csv.reader(get(CBOE.format(name)).decode("utf-8-sig").splitlines()))
+    # cdn.cboe.com redirects its quote files to cdn-api.cboe.com, which answers 403 without a cboe.com Referer; sent here in case the history files follow
+    rows = list(csv.reader(get(CBOE.format(name), headers=CBOE_REFERER).decode("utf-8-sig").splitlines()))
     head = [h.strip().upper() for h in rows[0]]
     col = head.index("CLOSE") if "CLOSE" in head else len(head) - 1
     out = {}
@@ -90,10 +92,32 @@ def yahoo(sym, start=dt.date(1990, 1, 1)):
     raise RuntimeError(f"yahoo {sym}: {last}")
 
 
+COINBASE = "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400&start={}&end={}"
+
+
+def btc_gapfill(btc):
+    """Yahoo posts Bitcoin's daily bar for a UTC day several hours after it ends, so the 00:40 and 03:40 UTC builds miss
+    the last finished day. Fill finished UTC days of the past week that Yahoo doesn't have yet from Coinbase's daily
+    candles; a later run replaces them with Yahoo's own closes."""
+    upto = dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1)
+    missing = {upto - dt.timedelta(days=k) for k in range(7)} - set(btc)
+    if not missing:
+        return btc
+    try:
+        rows = json.loads(get(COINBASE.format(min(missing).isoformat() + "T00:00:00Z", (upto + dt.timedelta(days=1)).isoformat() + "T00:00:00Z")))
+        for t, _lo, _hi, _op, cl, _vol in rows:
+            d = dt.datetime.fromtimestamp(t, dt.timezone.utc).date()
+            if d in missing:
+                btc[d] = float(cl)
+    except Exception as e:  # noqa: BLE001
+        print("Bitcoin gap fill from Coinbase skipped:", e)
+    return btc
+
+
 def load_remote():
     return {"vix": cboe("VIX"), "vvix": cboe("VVIX"), "spx": yahoo("^GSPC", dt.date(2003, 1, 1)),
             "move": yahoo("^MOVE", dt.date(2002, 1, 1)), "dxy": yahoo("DX-Y.NYB", dt.date(2002, 1, 1)),
-            "btc": yahoo("BTC-USD", dt.date(2014, 1, 1))}
+            "btc": btc_gapfill(yahoo("BTC-USD", dt.date(2014, 1, 1)))}
 
 
 def load_local(folder):
